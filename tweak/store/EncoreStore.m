@@ -289,7 +289,7 @@ static void ELBusyButton(EncoreStoreButton *state) {
         cover.backgroundColor = UIColor.secondarySystemBackgroundColor;
         cover.isAccessibilityElement = YES;
         cover.accessibilityLabel = [NSLocale.preferredLanguages.firstObject hasPrefix:@"vi"]
-            ? @"Đang xử lý" : @"Adapting";
+            ? @"Đang xử lý" : ELText(@"Adapting", @"正在适配");
         cover.accessibilityTraits = UIAccessibilityTraitNotEnabled;
         UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc]
             initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
@@ -390,6 +390,8 @@ static void reloadUpdates(void) {               // main thread
 #include <dlfcn.h>
 #include <string.h>
 static BOOL hiddenUpdate(id update, NSDictionary *states) {
+    SEL installed = sel_registerName("installDate");        // "Updated Recently" is history, not an offer
+    if ([update respondsToSelector:installed] && ((id(*)(id,SEL))objc_msgSend)(update,installed)) return NO;
     SEL raw = sel_registerName("rawUpdateDictionary");
     id data = [update isKindOfClass:NSDictionary.class] ? update :
         ([update respondsToSelector:raw] ? ((id(*)(id,SEL))objc_msgSend)(update,raw) : nil);
@@ -405,10 +407,9 @@ static BOOL hiddenUpdate(id update, NSDictionary *states) {
     return hidden == 1;
 }
 
-static void filterStore(void) {
-    dlopen("/System/Library/PrivateFrameworks/AppStoreDaemon.framework/AppStoreDaemon",RTLD_LAZY);
-    Class cls = NSClassFromString(@"ASDSoftwareUpdatesStore");
-    SEL sel = sel_registerName("getUpdatesWithCompletionBlock:");
+static void filterList(const char *name, const char *selector) {
+    Class cls = objc_getClass(name);
+    SEL sel = sel_registerName(selector);
     Method m = cls ? class_getInstanceMethod(cls,sel) : NULL;
     if (!m || method_getNumberOfArguments(m)!=3 || method_getTypeEncoding(m)[0]!='v') return;
     char arg[16] = {};
@@ -420,13 +421,25 @@ static void filterStore(void) {
         void (*call)(id,SEL,Reply) = (void(*)(id,SEL,Reply))original;
         if (!reply) { call(store,sel,nil); return; }
         call(store,sel,^(NSArray *items,NSError *error) {
-            if (error || ![items isKindOfClass:NSArray.class] || !items.count) { reply(items,error); return; }
+            // Without compatibility the App Store only offers what this iOS runs: nothing of that is hidden.
+            if (error || ![items isKindOfClass:NSArray.class] || !items.count ||
+                !access(kSpoofOff.fileSystemRepresentation, F_OK)) { reply(items,error); return; }
             NSDictionary *states = ELSnapshot();
             NSMutableArray *visible = [NSMutableArray array];
             for (id item in items) if (!hiddenUpdate(item,states)) [visible addObject:item];
+            os_log(OS_LOG_DEFAULT, "EncoreStore: %{public}s offers %lu updates, %lu hidden", name,
+                   (unsigned long)items.count, (unsigned long)(items.count - visible.count));
             reply(visible.count == items.count ? items : visible.copy,error);
         });
     }));
+}
+
+// iOS 17's App Store can ask either class, and neither calls the other.
+static void filterStore(void) {
+    dlopen("/System/Library/PrivateFrameworks/AppStoreDaemon.framework/AppStoreDaemon",RTLD_LAZY);
+    const char *classes[] = {"ASDSoftwareUpdatesStore", "ASDUpdatesService"};
+    const char *selectors[] = {"getUpdatesWithCompletionBlock:", "getUpdatesIncludingMetricsWithCompletionBlock:"};
+    for (int c = 0; c < 2; c++) for (int s = 0; s < 2; s++) filterList(classes[c], selectors[s]);
 }
 
 static void begin(void) {

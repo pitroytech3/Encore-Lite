@@ -902,6 +902,24 @@ static NSComparisonResult compareVersions(NSString *one, NSString *two) {
     return NSOrderedSame;
 }
 
+#import "../UpdatePolicy.h"
+static NSString *const selectionKey = @"EncoreUpdateSelection";
+
+// Keep choices across refreshes, but publish only apps in the current list.
+// A native update must not remain hidden once an app no longer needs Encore.
+// Nothing is hidden before the page with the switches was opened once.
+static void publishSelection(NSArray *apps) {
+    NSDictionary *choices = [NSUserDefaults.standardUserDefaults dictionaryForKey:selectionKey];
+    if (!apps || !choices) return; // No successful scan yet, or never asked for.
+    NSMutableDictionary *active = [NSMutableDictionary dictionary];
+    for (NSDictionary *app in apps) {
+        NSString *bid = app[@"id"];
+        if (ELValidID(bid)) active[bid] = choices[bid] ?: @NO;
+    }
+    if (![ELSnapshot() isEqual:active] && [active writeToFile:ELPolicyPath atomically:YES])
+        notify_post(EL_POLICY_CHANGED);
+}
+
 // The App Store's daemon knows which installed apps have an update, but not what they need: that is in Apple's public list of apps.
 // Nothing is installed by this. The daemon is asked for a fresh list first: its own can be months old.
 @interface NewerVersions : NSObject
@@ -926,7 +944,7 @@ static NSComparisonResult compareVersions(NSString *one, NSString *two) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self->_run != run) return;
         self->_run = nil; self->_loading = NO; self->_error = error;
-        if (apps) { self->_apps = apps; self->_when = NSDate.date; }
+        if (apps) { self->_apps = apps; self->_when = NSDate.date; publishSelection(self.apps); }
         [self changed];
     });
 }
@@ -1044,22 +1062,6 @@ static NSString *dayOf(NSDate *date) { return [date isKindOfClass:NSDate.class] 
 }
 @end
 
-#import "../UpdatePolicy.h"
-static NSString *const selectionKey = @"EncoreUpdateSelection";
-
-// Keep choices across refreshes, but publish only apps in the current list.
-// A native update must not remain hidden once an app no longer needs Encore.
-static void publishSelection(NSArray *apps, NSDictionary *choices) {
-    if (!apps) return; // No successful scan yet.
-    NSMutableDictionary *active = [NSMutableDictionary dictionary];
-    for (NSDictionary *app in apps) {
-        NSString *bid = app[@"id"];
-        if (ELValidID(bid)) active[bid] = choices[bid] ?: @NO;
-    }
-    if (![ELSnapshot() isEqual:active] && [active writeToFile:ELPolicyPath atomically:YES])
-        notify_post(EL_POLICY_CHANGED);
-}
-
 @interface NewerController : UITableViewController
 @end
 @implementation NewerController { NSDictionary *_notes; NSArray<NSDictionary *> *_apps; }
@@ -1079,8 +1081,11 @@ static void publishSelection(NSArray *apps, NSDictionary *choices) {
     _apps = NewerVersions.shared.apps;
     if (!NewerVersions.shared.loading) {
         [self.refreshControl endRefreshing];
-        if (!NewerVersions.shared.error)
-            publishSelection(_apps, [NSUserDefaults.standardUserDefaults dictionaryForKey:selectionKey]);
+        if (!NewerVersions.shared.error) {
+            NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+            if (_apps && ![defaults dictionaryForKey:selectionKey]) [defaults setObject:@{} forKey:selectionKey];
+            publishSelection(_apps);
+        }
     }
     [self.tableView reloadData];
 }
@@ -1114,7 +1119,7 @@ static void publishSelection(NSArray *apps, NSDictionary *choices) {
             NSMutableDictionary *choices = [[defaults dictionaryForKey:selectionKey] mutableCopy] ?: [NSMutableDictionary dictionary];
             choices[bid] = @(sender.on);
             [defaults setObject:choices forKey:selectionKey];
-            publishSelection(controller->_apps, choices);
+            publishSelection(controller->_apps);
         }] forControlEvents:UIControlEventValueChanged];
         cell.accessoryView = toggle;
     }

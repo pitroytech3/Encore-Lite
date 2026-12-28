@@ -34,57 +34,100 @@ static UIView *ELMark(CGFloat size) {
     return mark;
 }
 
-static void ELCenter(void) {
-    BOOL visible = ELActiveKey && !ELDisplayOff();
-    if (!visible || ELWindow.windowScene.activationState == UISceneActivationStateUnattached) {
-        ELWindow.hidden = YES;
-        ELWindow.rootViewController = nil;
-        ELWindow = nil;
+// The cameras behind the Dynamic Island have no pixels. The black shape grows past both of them, and the ball rolls from one side to
+// the other: it passes behind the cameras. Sizes are those of the iPhone 14 Pro and 15, in points of a screen that is not zoomed.
+static const CGFloat ELIslandWidth = 126, ELIslandHeight = 37, ELIslandTop = 11, ELIslandSide = 28;
+
+static UIImageView *ELBall(CGFloat size, CGFloat scale) {
+    SEL icon = sel_registerName("_applicationIconImageForBundleIdentifier:format:scale:");
+    UIImage *art = [UIImage respondsToSelector:icon]
+        ? ((id(*)(id,SEL,id,NSInteger,CGFloat))objc_msgSend)(UIImage.class, icon, @"dev.px86.encorelite", 2, scale) : nil;
+    UIImageView *ball = [[UIImageView alloc] initWithFrame:CGRectMake(0, 0, size, size)];
+    ball.image = art ?: [UIImage systemImageNamed:@"arrow.triangle.2.circlepath.circle.fill"];
+    ball.tintColor = UIColor.systemTealColor;
+    ball.contentMode = UIViewContentModeScaleAspectFill;
+    ball.layer.cornerRadius = size / 2;
+    ball.clipsToBounds = YES;
+    return ball;
+}
+
+// From the middle to one side, across to the other and back, turning as far as a ball of this size rolls.
+static void ELRoll(UIView *ball, CGFloat travel) {
+    CGFloat radius = CGRectGetWidth(ball.bounds) / 2;
+    if (UIAccessibilityIsReduceMotionEnabled()) {
+        ball.transform = CGAffineTransformMakeTranslation(-travel, 0);      // the middle can be behind the camera
+        return;
     }
+    for (NSString *axis in @[@"transform.translation.x", @"transform.rotation.z"]) {
+        CGFloat far = [axis hasSuffix:@".x"] ? travel : travel / radius;
+        CAKeyframeAnimation *roll = [CAKeyframeAnimation animationWithKeyPath:axis];
+        roll.values = @[@0, @(far), @0, @(-far), @0];
+        CAMediaTimingFunction *slows = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+        CAMediaTimingFunction *speeds = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
+        roll.timingFunctions = @[slows, speeds, slows, speeds];
+        roll.duration = 3.2;
+        roll.repeatCount = HUGE_VALF;
+        roll.removedOnCompletion = NO;                  // stays when SpringBoard goes to the background
+        [ball.layer addAnimation:roll forKey:axis];
+    }
+}
+
+static void ELHideCenter(BOOL animated) {
+    ELActivityWindow *window = ELWindow;
+    ELWindow = nil;
+    if (!window) return;
+    UIView *shape = window.rootViewController.view.subviews.firstObject;
+    void (^end)(void) = ^{ window.hidden = YES; window.rootViewController = nil; };
+    if (!animated) { end(); return; }
+    [UIView animateWithDuration:0.3 animations:^{
+        shape.transform = CGAffineTransformMakeScale(ELIslandWidth / (ELIslandWidth + 2 * ELIslandSide), 1);
+        shape.alpha = 0;
+    } completion:^(BOOL finished) { end(); }];
+}
+
+static void ELCenter(void) {
+    BOOL off = ELDisplayOff(), visible = ELActiveKey && !off;
+    if (!visible || ELWindow.windowScene.activationState == UISceneActivationStateUnattached) ELHideCenter(!visible && !off);
     if (!visible || ELWindow) return;
+    UIWindowScene *found = nil;
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-        if (![scene isKindOfClass:UIWindowScene.class]) continue;
-        UIWindowScene *ws = (UIWindowScene *)scene;
-        if (ws.screen != UIScreen.mainScreen || ws.activationState == UISceneActivationStateUnattached) continue;
-        ELWindow = [[ELActivityWindow alloc] initWithWindowScene:ws];
-        ELWindow.windowLevel = UIWindowLevelStatusBar + 1;
-        ELWindow.userInteractionEnabled = NO;
-        ELWindow.backgroundColor = UIColor.clearColor;
-        ELWindow.rootViewController = [UIViewController new];
-        UIView *root = ELWindow.rootViewController.view;
-        root.backgroundColor = UIColor.clearColor;
-        // Keep the travel path on actual pixels, below the camera cutout.
-        SEL icon = sel_registerName("_applicationIconImageForBundleIdentifier:format:scale:");
-        UIImage *art = nil;
-        if ([UIImage respondsToSelector:icon])
-            art = ((id(*)(id,SEL,id,NSInteger,CGFloat))objc_msgSend)(UIImage.class,icon,
-                @"dev.px86.encorelite",2,ws.screen.scale);
-        UIView *mark = art ? [[UIImageView alloc] initWithImage:art] : ELMark(12);
-        mark.layer.cornerRadius = 6;
-        mark.clipsToBounds = YES;
-        mark.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.65].CGColor;
-        mark.layer.borderWidth = 0.5;
-        mark.translatesAutoresizingMaskIntoConstraints = NO;
-        [root addSubview:mark];
-        [NSLayoutConstraint activateConstraints:@[
-            [mark.widthAnchor constraintEqualToConstant:12], [mark.heightAnchor constraintEqualToConstant:12],
-            [mark.centerXAnchor constraintEqualToAnchor:root.centerXAnchor],
-            [mark.topAnchor constraintEqualToAnchor:root.safeAreaLayoutGuide.topAnchor constant:1]
-        ]];
-        ELWindow.hidden = NO;
-        if (!UIAccessibilityIsReduceMotionEnabled()) {
-            // Start in the middle, roll two turns across, then reverse.
-            for (NSString *axis in @[@"transform.translation.x", @"transform.rotation.z"]) {
-                CGFloat half = [axis hasSuffix:@".x"] ? 12*M_PI : 2*M_PI;
-                CAKeyframeAnimation *roll = [CAKeyframeAnimation animationWithKeyPath:axis];
-                roll.values = @[@0, @(half), @0, @(-half), @0];
-                roll.calculationMode = kCAAnimationCubic;
-                roll.duration = 3.2;
-                roll.repeatCount = HUGE_VALF;
-                [mark.layer addAnimation:roll forKey:axis];
-            }
-        }
-        break;
+        if (![scene isKindOfClass:UIWindowScene.class] || ((UIWindowScene *)scene).screen != UIScreen.mainScreen ||
+            scene.activationState == UISceneActivationStateUnattached) continue;
+        if (!found || scene.activationState == UISceneActivationStateForegroundActive) found = (UIWindowScene *)scene;
+    }
+    if (!found) return;
+    ELWindow = [[ELActivityWindow alloc] initWithWindowScene:found];
+    ELWindow.windowLevel = UIWindowLevelStatusBar + 1;
+    ELWindow.userInteractionEnabled = NO;
+    ELWindow.backgroundColor = UIColor.clearColor;
+    ELWindow.rootViewController = [UIViewController new];
+    UIView *root = ELWindow.rootViewController.view;
+    root.backgroundColor = UIColor.clearColor;
+    ELWindow.hidden = NO;
+    [ELWindow layoutIfNeeded];
+    CGFloat middle = CGRectGetMidX(root.bounds), scale = found.screen.scale;
+    CGFloat top = MAX(ELWindow.safeAreaInsets.top, CGRectGetHeight(found.statusBarManager.statusBarFrame));
+    CGFloat zoom = 3 / MAX(found.screen.nativeScale, 1);        // Display Zoom draws the same island with fewer points
+    if (top > 50 * MIN(zoom, 1)) {                              // a notch ends at 50 or above
+        CGFloat width = (ELIslandWidth + 2 * ELIslandSide) * zoom, height = ELIslandHeight * zoom, size = 22 * zoom;
+        UIView *shape = [[UIView alloc] initWithFrame:CGRectMake(middle - width / 2, ELIslandTop * zoom, width, height)];
+        shape.backgroundColor = UIColor.blackColor;
+        shape.layer.cornerRadius = height / 2;
+        shape.layer.cornerCurve = kCACornerCurveContinuous;
+        shape.clipsToBounds = YES;
+        UIView *ball = ELBall(size, scale);
+        ball.center = CGPointMake(width / 2, height / 2);
+        [shape addSubview:ball];
+        [root addSubview:shape];
+        ELRoll(ball, (width - height) / 2);                     // up to the middle of the round ends
+        shape.transform = CGAffineTransformMakeScale(ELIslandWidth / (ELIslandWidth + 2 * ELIslandSide), 1);
+        [UIView animateWithDuration:0.45 delay:0 usingSpringWithDamping:0.75 initialSpringVelocity:0 options:0
+                         animations:^{ shape.transform = CGAffineTransformIdentity; } completion:nil];
+    } else {
+        UIView *ball = ELBall(12, scale);                       // no island: a small one below the clock and the notch
+        ball.center = CGPointMake(middle, top + 7);
+        [root addSubview:ball];
+        ELRoll(ball, 12 * M_PI);
     }
 }
 
@@ -194,8 +237,21 @@ static void observeDirectory(void) {
     }
 }
 
+// Where encore-patch keeps what this process may read: kShared, and kState where that is the same, in patcher/main.mm. RootHide's folder
+// has another name after each jailbreak, and this library is in it.
+static NSString *sharedFolder(void) {
+    Dl_info here;
+    NSString *path = dladdr((const void *)sharedFolder, &here) && here.dli_fname ? @(here.dli_fname) : @"";
+    NSRange mark = [path rangeOfString:@"/.jbroot-"];
+    if (mark.length) {
+        NSRange end = [path rangeOfString:@"/" options:0 range:NSMakeRange(NSMaxRange(mark), path.length - NSMaxRange(mark))];
+        if (end.length) return [[path substringToIndex:end.location] stringByAppendingString:@"/var/lib/encore-lite"];
+    }
+    return !access("/var/jb/var/lib", F_OK) ? @"/var/jb/var/lib/encore-lite" : @"/var/lib/encore-lite";
+}
+
 static void ELWatchSummary(void) {
-    folder = !access("/var/jb/var/lib", F_OK) ? @"/var/jb/var/lib/encore-lite" : @"/var/lib/encore-lite";
+    folder = sharedFolder();
     queue = dispatch_queue_create("dev.px86.encorelite.summary", DISPATCH_QUEUE_SERIAL);
     dispatch_async(queue, ^{ observeDirectory(); });
 }
