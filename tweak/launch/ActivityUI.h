@@ -190,6 +190,9 @@ static NSString *folder;
 static dispatch_queue_t queue;
 static dispatch_source_t watch;
 static unsigned revision;
+static NSString *reported;                              // the app that is shown as being adapted
+static CFAbsoluteTime since;
+static const CFTimeInterval ELShortest = 6;             // a small app takes two seconds: nobody would see what the sign was
 
 static void readWorking(void) {
     unsigned current = ++revision;
@@ -199,6 +202,18 @@ static void readWorking(void) {
     BOOL visible = pid > 0 && [identifier isKindOfClass:NSString.class] && [identifier length] &&
         [@[@"Updating", @"Preparing", @"Checking", @"Patching", @"Signing", @"Installing", @"Decrypting"] containsObject:step]
         && (kill(pid, 0) == 0 || errno == EPERM);
+    if (visible) {
+        if (![reported isEqual:identifier]) { reported = [identifier copy]; since = CFAbsoluteTimeGetCurrent(); }
+    } else if (reported) {
+        CFTimeInterval left = since + ELShortest - CFAbsoluteTimeGetCurrent();
+        if (left > 0 && left <= ELShortest) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(left * NSEC_PER_SEC)), queue, ^{
+                if (current == revision) readWorking();
+            });
+            return;
+        }
+        reported = nil;
+    }
     ELReportActivity(visible ? identifier : nil);
     if (!visible) return;
     // A killed task might not have removed its snapshot. No wakeups while idle.
@@ -224,6 +239,7 @@ static void observeDirectory(void) {
             dispatch_source_cancel(watch);
             watch = nil;
             ELReportActivity(nil);
+            reported = nil;
             ++revision;
             observeDirectory();
         } else if (!parent) readWorking();

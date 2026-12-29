@@ -390,8 +390,6 @@ static void reloadUpdates(void) {               // main thread
 #include <dlfcn.h>
 #include <string.h>
 static BOOL hiddenUpdate(id update, NSDictionary *states) {
-    SEL installed = sel_registerName("installDate");        // "Updated Recently" is history, not an offer
-    if ([update respondsToSelector:installed] && ((id(*)(id,SEL))objc_msgSend)(update,installed)) return NO;
     SEL raw = sel_registerName("rawUpdateDictionary");
     id data = [update isKindOfClass:NSDictionary.class] ? update :
         ([update respondsToSelector:raw] ? ((id(*)(id,SEL))objc_msgSend)(update,raw) : nil);
@@ -411,6 +409,7 @@ static void filterList(const char *name, const char *selector) {
     Class cls = objc_getClass(name);
     SEL sel = sel_registerName(selector);
     Method m = cls ? class_getInstanceMethod(cls,sel) : NULL;
+    os_log(OS_LOG_DEFAULT, "EncoreStore: %{public}s %{public}s %{public}s", name, selector, m ? method_getTypeEncoding(m) : "is missing");
     if (!m || method_getNumberOfArguments(m)!=3 || method_getTypeEncoding(m)[0]!='v') return;
     char arg[16] = {};
     method_getArgumentType(m,2,arg,sizeof(arg));
